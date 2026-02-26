@@ -584,8 +584,8 @@ server <- function(input, output, session) {
     n <- length(conc_selected())
     nrows <- ceiling(max(n, 1) / 3)
     h <- max(nrows * 300, 400)
-    tags$details(
-      tags$summary("Interaction Plots"),
+    tagList(
+      tags$h4("Interaction Plots"),
       plotOutput("conc_interaction_plot", height = paste0(h, "px"))
     )
   })
@@ -596,6 +596,9 @@ server <- function(input, output, session) {
     if (!res$is_twoway || length(sel) == 0) return()
     df <- pd$sample_data
     for (c in sel) if (c %in% colnames(pd$concentrations)) df[[c]] <- pd$concentrations[[c]]
+    df <- df[!is.na(df[[res$factor_a_col]]) & !is.na(df[[res$factor_b_col]]) &
+               as.character(df[[res$factor_a_col]]) != "nan" &
+               as.character(df[[res$factor_b_col]]) != "nan", ]
     plot_twoway_interaction_multi_panel(
       data=df, value_cols=sel,
       factor_a_col=res$factor_a_col, factor_b_col=res$factor_b_col,
@@ -1062,8 +1065,10 @@ server <- function(input, output, session) {
     n <- length(rat_selected())
     nrows <- ceiling(max(n, 1) / 3)
     h <- max(nrows * 300, 400)
-    tags$details(tags$summary("Interaction Plots"),
-                 plotOutput("rat_interaction_plot", height = paste0(h, "px")))
+    tagList(
+      tags$h4("Interaction Plots"),
+      plotOutput("rat_interaction_plot", height = paste0(h, "px"))
+    )
   })
   
   output$rat_interaction_plot <- renderPlot({
@@ -1072,6 +1077,9 @@ server <- function(input, output, session) {
     if (!res$is_twoway || length(sel) == 0) return()
     rat_data <- cbind(pd$sample_data[,c(res$factor_a_col,res$factor_b_col),drop=FALSE],
                        pd$ratios[,sel,drop=FALSE])
+    rat_data <- rat_data[!is.na(rat_data[[res$factor_a_col]]) & !is.na(rat_data[[res$factor_b_col]]) &
+                           as.character(rat_data[[res$factor_a_col]]) != "nan" &
+                           as.character(rat_data[[res$factor_b_col]]) != "nan", ]
     plot_twoway_interaction_multi_panel(
       data=rat_data, value_cols=sel,
       factor_a_col=res$factor_a_col, factor_b_col=res$factor_b_col,
@@ -1254,15 +1262,33 @@ server <- function(input, output, session) {
     )
   }
   
-  # Helper: get metadata columns
+  # Helper: get metadata columns (sample ID, group, factors, other meta)
   export_metadata <- reactive({
     req(processed_data())
-    pd    <- processed_data()
-    id_c  <- pd$structure$sample_id_col
-    gc    <- pd$structure$group_col
-    cols  <- c(id_c, gc)
-    cols  <- cols[!is.null(cols) & cols %in% colnames(pd$sample_data)]
-    if (length(cols) > 0) pd$sample_data[, cols, drop=FALSE]
+    pd  <- processed_data()
+    s   <- pd$structure
+
+    # Collect all metadata columns in a logical order
+    cols <- character(0)
+
+    # 1. Sample ID
+    if (!is.null(s$sample_id_col)) cols <- c(cols, s$sample_id_col)
+
+    # 2. Individual factor columns (Factor_Sex, Factor_Age, etc.)
+    fac_cols <- unlist(s$factors)
+    if (length(fac_cols) > 0) cols <- c(cols, fac_cols)
+
+    # 3. Group / interaction column
+    if (!is.null(s$group_col)) cols <- c(cols, s$group_col)
+
+    # 4. Other metadata columns
+    if (length(s$other_meta_cols) > 0) cols <- c(cols, s$other_meta_cols)
+
+    # Deduplicate and keep only columns that exist
+    cols <- unique(cols)
+    cols <- cols[cols %in% colnames(pd$sample_data)]
+
+    if (length(cols) > 0) pd$sample_data[, cols, drop = FALSE]
     else data.frame(Row = seq_len(nrow(pd$sample_data)))
   })
   
@@ -1358,16 +1384,40 @@ server <- function(input, output, session) {
                                    format(Sys.time(),"%Y%m%d_%H%M")),
     content  = function(file) {
       req(processed_data(), analysis_results())
-      withProgress(message="Building ZIP package...", value=0.5, {
+      withProgress(message="Building ZIP package...", value=0.1, {
+        pd  <- processed_data()
+        res <- analysis_results()
+
+        incProgress(0.2, detail = "Generating figures...")
+        figures <- tryCatch(
+          generate_all_export_figures(
+            processed        = pd,
+            analysis_results = res,
+            settings         = list(
+              plot_type   = input$plot_type,
+              palette     = input$color_palette,
+              style       = input$plot_style,
+              show_points = input$show_points,
+              alpha       = input$alpha
+            )
+          ),
+          error = function(e) {
+            showNotification(paste("Figure generation warning:", e$message),
+                              type = "warning", duration = 5)
+            list()
+          }
+        )
+
+        incProgress(0.5, detail = "Packaging results...")
         zip_path <- create_results_zip(
-          processed        = processed_data(),
-          analysis_results = analysis_results(),
-          figures_list     = list(),
+          processed        = pd,
+          analysis_results = res,
+          figures_list     = figures,
           outpath          = file,
           alpha            = input$alpha
         )
         if (is.null(zip_path) || !file.exists(zip_path)) {
-          showNotification("ZIP creation failed – zip package may not be installed.",
+          showNotification("ZIP creation failed \u2013 zip package may not be installed.",
                             type="warning")
         }
         incProgress(1)

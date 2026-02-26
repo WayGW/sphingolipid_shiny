@@ -30,8 +30,13 @@ LOD_STRING_VALUES <- c("-----", "----", "---", "LOD", "BLQ", "ND", "N/D",
 STANDARD_PATTERNS <- c("std\\s*\\d+", "standard", "cal\\s*\\d+",
                         "calibr", "qc\\s*\\d*", "blank")
 
-SAMPLE_ID_PATTERNS <- c("^sample[\\s_-]*(id|name|#)?$", "^name$",
-                         "^id$", "^specimen$")
+SAMPLE_ID_PATTERNS <- c("^sample[\\s_-]*(id|name|#|no\\.?|num(ber)?)?$",
+                         "^name$", "^id$", "^specimen$",
+                         "^subject[\\s_-]*(id|no\\.?)?$",
+                         "^patient[\\s_-]*(id|no\\.?)?$",
+                         "^animal[\\s_-]*(id|no\\.?)?$",
+                         "^mouse[\\s_-]*(id|no\\.?)?$",
+                         "^data[\\s_-]*filename$")
 
 GROUP_PATTERNS <- c("^(group|type|category|class|condition|treatment)$",
                     "^sample[\\s_-]*type$")
@@ -157,6 +162,26 @@ get_sample_sheets <- function(filepath) {
 }
 
 # --------------------------------------------------------------------------
+# Regex detection: identify columns that look like sphingolipids
+# --------------------------------------------------------------------------
+
+.looks_like_sphingolipid <- function(name) {
+  if (is.na(name) || !nzchar(trimws(name))) return(FALSE)
+  name <- trimws(name)
+  patterns <- c(
+    "^C\\d+[:\\-]?\\d*\\s*[\\-]?(Cer|SM|DHC|CP|C1P|HexCer)",
+    "^(S|DHS|Sph)[:\\-]?d\\d+",
+    "^S1P",
+    "^GLU[\\-]?C",
+    "^3KDHS",
+    "Ceramide",
+    "Sphingomyelin",
+    "Sphingosine"
+  )
+  any(sapply(patterns, function(p) grepl(p, name, ignore.case = TRUE, perl = TRUE)))
+}
+
+# --------------------------------------------------------------------------
 # Header / data-start detection
 # --------------------------------------------------------------------------
 
@@ -164,15 +189,19 @@ get_sample_sheets <- function(filepath) {
   # Scan first 15 rows for a row containing >=2 known sphingolipid names
   panel_names <- sphingolipid_panel$abbreviation
   max_scan <- min(15, nrow(raw_df))
-  
+
   best_row <- 1
   best_count <- 0
-  
+
   for (i in seq_len(max_scan)) {
     row_vals <- as.character(unlist(raw_df[i, ]))
+    # Exact panel matches
     count <- sum(row_vals %in% panel_names)
-    if (count > best_count) {
-      best_count <- count
+    # Also count regex pattern matches for sphingolipid-like names
+    pattern_count <- sum(sapply(row_vals, .looks_like_sphingolipid))
+    total <- max(count, pattern_count)
+    if (total > best_count) {
+      best_count <- total
       best_row <- i
     }
   }
@@ -187,19 +216,23 @@ get_sample_sheets <- function(filepath) {
 #' Returns a list with structure metadata
 detect_structure <- function(raw_df, sphingolipid_panel = SPHINGOLIPID_PANEL) {
   header_row <- .find_header_row(raw_df, sphingolipid_panel)
-  
+
   # Set header
   headers <- as.character(unlist(raw_df[header_row, ]))
-  
+
   # Data rows start after header
   data_df <- raw_df[(header_row + 1):nrow(raw_df), ]
   colnames(data_df) <- headers
   data_df <- data_df[!apply(data_df, 1, function(r) all(is.na(r))), ]  # drop empty rows
-  
+
   panel_names <- sphingolipid_panel$abbreviation
-  
-  # Identify sphingolipid columns (exact match to panel)
+
+  # Identify sphingolipid columns: exact match first, then regex fallback
   sl_cols <- headers[headers %in% panel_names]
+  # Regex fallback for columns not matched but that look like sphingolipids
+  unmatched <- headers[!(headers %in% panel_names) & !is.na(headers) & headers != ""]
+  regex_hits <- unmatched[sapply(unmatched, .looks_like_sphingolipid)]
+  sl_cols <- unique(c(sl_cols, regex_hits))
   
   # Identify metadata columns
   non_sl <- headers[!(headers %in% panel_names) & !is.na(headers) & headers != ""]
@@ -266,37 +299,65 @@ detect_structure <- function(raw_df, sphingolipid_panel = SPHINGOLIPID_PANEL) {
 .parse_data <- function(raw_df, structure) {
   header_row <- structure$header_row
   headers    <- structure$headers
-  
-  data_df <- raw_df[(header_row + 1):nrow(raw_df), ]
+
+  data_df <- as.data.frame(raw_df[(header_row + 1):nrow(raw_df), ], stringsAsFactors = FALSE)
   colnames(data_df) <- headers
+  # Drop columns with NA names (blank Excel columns)
+  valid_cols <- !is.na(colnames(data_df)) & colnames(data_df) != ""
+  data_df <- data_df[, valid_cols, drop = FALSE]
   data_df <- data_df[!apply(data_df, 1, function(r) all(is.na(r))), ]
-  
-  # Remove standard / calibration rows
+
+  # Remove standard / calibration rows by checking ALL text columns
+  std_pattern <- paste(STANDARD_PATTERNS, collapse = "|")
+
+  # Check group column
   group_col <- structure$group_col
   if (!is.null(group_col) && group_col %in% colnames(data_df)) {
-    std_mask <- grepl(paste(STANDARD_PATTERNS, collapse = "|"),
-                      as.character(data_df[[group_col]]),
+    std_mask <- grepl(std_pattern, as.character(data_df[[group_col]]),
                       ignore.case = TRUE)
     data_df <- data_df[!std_mask, ]
   }
-  
-  # Also remove rows where sample ID looks like a standard
+
+  # Check sample ID column
   sid <- structure$sample_id_col
   if (!is.null(sid) && sid %in% colnames(data_df)) {
-    std_mask2 <- grepl(paste(STANDARD_PATTERNS, collapse = "|"),
-                       as.character(data_df[[sid]]),
+    std_mask2 <- grepl(std_pattern, as.character(data_df[[sid]]),
                        ignore.case = TRUE)
     data_df <- data_df[!std_mask2, ]
   }
-  
-  # Remove "Data Filename"-style rows with std patterns
+
+  # Check "Data Filename" column
   if ("Data Filename" %in% colnames(data_df)) {
-    std_mask3 <- grepl(paste(STANDARD_PATTERNS, collapse = "|"),
-                       as.character(data_df[["Data Filename"]]),
+    std_mask3 <- grepl(std_pattern, as.character(data_df[["Data Filename"]]),
                        ignore.case = TRUE)
     data_df <- data_df[!std_mask3, ]
   }
-  
+
+  # Check ALL non-sphingolipid text columns for standard patterns
+  # This catches cases where group_col / sample_id_col detection failed
+  non_sl_cols <- setdiff(colnames(data_df), structure$sphingolipid_cols)
+  non_sl_cols <- non_sl_cols[!is.na(non_sl_cols) & non_sl_cols != ""]
+  for (col in non_sl_cols) {
+    if (col %in% c(group_col, sid, "Data Filename")) next
+    if (!(col %in% colnames(data_df))) next
+    vals <- as.character(data_df[[col]])
+    std_mask_extra <- grepl(std_pattern, vals, ignore.case = TRUE)
+    if (any(std_mask_extra) && sum(std_mask_extra) < nrow(data_df)) {
+      data_df <- data_df[!std_mask_extra, ]
+    }
+  }
+
+  # Remove rows where ALL metadata columns are NA (blank/standard rows that
+  # survived filtering because they have numeric SL values but no group info)
+  meta_cols <- c(group_col, sid, structure$other_meta_cols)
+  meta_cols <- meta_cols[!is.na(meta_cols) & nchar(meta_cols) > 0 & meta_cols %in% colnames(data_df)]
+  if (length(meta_cols) > 0) {
+    all_meta_na <- apply(data_df[, meta_cols, drop = FALSE], 1, function(r) {
+      all(is.na(r) | trimws(as.character(r)) == "" | tolower(trimws(as.character(r))) == "na")
+    })
+    data_df <- data_df[!all_meta_na, ]
+  }
+
   rownames(data_df) <- NULL
   data_df
 }
@@ -306,50 +367,81 @@ detect_structure <- function(raw_df, sphingolipid_panel = SPHINGOLIPID_PANEL) {
 # --------------------------------------------------------------------------
 
 #' Extract per-analyte LODs from the LC-MS standards sheet
-#' Uses the minimum positive standard concentration as LOD
+#' LOD = nominal concentration of the lowest standard where each analyte
+#'        was detected (had a positive measured value).
+#' Standard names like "Std 1 ngmL", "Std 3 ngmL", "Cal 10" encode the
+#' nominal concentration as the number following Std/Cal.
 extract_lods_from_standards <- function(filepath, sl_cols) {
   sheet_names <- tryCatch(.get_sheet_names(filepath), error = function(e) character(0))
   lcms_sheet  <- .find_lcms_sheet(sheet_names)
-  
+
   if (is.null(lcms_sheet)) return(list())
-  
+
   raw <- tryCatch(.read_sheet_raw(filepath, lcms_sheet), error = function(e) NULL)
   if (is.null(raw)) return(list())
-  
+
   # Find header row
   panel <- SPHINGOLIPID_PANEL
   header_row <- .find_header_row(raw, panel)
-  
+
   if (header_row > nrow(raw)) return(list())
-  
+
   headers <- as.character(unlist(raw[header_row, ]))
   if (nrow(raw) <= header_row) return(list())
-  
-  data_part <- raw[(header_row + 1):nrow(raw), ]
+
+  data_part <- as.data.frame(raw[(header_row + 1):nrow(raw), ], stringsAsFactors = FALSE)
   colnames(data_part) <- headers
-  
-  # Find filename column
+
+  # Find filename / identifier column
   fn_col <- headers[grepl("data.filename|filename|data file", headers, ignore.case = TRUE)][1]
-  
-  # Find standard rows
-  std_rows <- which(apply(data_part, 1, function(r) {
-    val <- if (!is.null(fn_col) && fn_col %in% names(r)) r[[fn_col]] else r[[1]]
-    grepl(paste(STANDARD_PATTERNS, collapse = "|"), as.character(val), ignore.case = TRUE)
-  }))
-  
-  if (length(std_rows) == 0) return(list())
-  
-  std_data <- data_part[std_rows, ]
-  
-  # For each sphingolipid column, find minimum positive value in std rows
+
+  # Get the label for each row (from filename column or first column)
+  row_labels <- if (!is.null(fn_col) && fn_col %in% colnames(data_part)) {
+    as.character(data_part[[fn_col]])
+  } else {
+    as.character(data_part[[1]])
+  }
+
+  # Identify standard rows and extract nominal concentrations from their names
+  # Pattern: "Std <number>" or "Cal <number>" — the number IS the concentration
+  std_conc_pattern <- "(?:std|cal|standard)\\s*([0-9]+\\.?[0-9]*)"
+  std_matches <- regmatches(row_labels,
+                            regexec(std_conc_pattern, row_labels, ignore.case = TRUE))
+
+  # Build a data.frame of: row index, nominal concentration
+  std_info <- data.frame(row_idx = integer(0), nominal_conc = numeric(0))
+  for (i in seq_along(std_matches)) {
+    m <- std_matches[[i]]
+    if (length(m) >= 2 && !is.na(m[2])) {
+      conc <- suppressWarnings(as.numeric(m[2]))
+      if (!is.na(conc) && conc > 0) {
+        std_info <- rbind(std_info, data.frame(row_idx = i, nominal_conc = conc))
+      }
+    }
+  }
+
+  if (nrow(std_info) == 0) return(list())
+
+  # Sort by nominal concentration (lowest first)
+  std_info <- std_info[order(std_info$nominal_conc), ]
+
+  # For each analyte, find the lowest nominal concentration where the analyte
+  # was actually detected (had a positive measured value)
   lods <- list()
   for (col in sl_cols) {
-    if (col %in% colnames(std_data)) {
-      vals <- suppressWarnings(as.numeric(as.character(std_data[[col]])))
-      pos_vals <- vals[!is.na(vals) & vals > 0]
-      if (length(pos_vals) > 0) {
-        lods[[col]] <- min(pos_vals)
+    if (!(col %in% colnames(data_part))) next
+    for (j in seq_len(nrow(std_info))) {
+      row_i <- std_info$row_idx[j]
+      val <- suppressWarnings(as.numeric(as.character(data_part[row_i, col])))
+      if (!is.na(val) && val > 0) {
+        # This analyte was detected at this standard level
+        lods[[col]] <- std_info$nominal_conc[j]
+        break
       }
+    }
+    # If analyte was not detected at ANY standard, use the highest nominal conc
+    if (is.null(lods[[col]])) {
+      lods[[col]] <- max(std_info$nominal_conc)
     }
   }
   lods
@@ -629,16 +721,44 @@ load_and_process <- function(filepath, lod_handling = "half_lod",
       structure$group_col <- "Group_Interaction"
     }
   }
-  
+
+  # Final cleanup: remove rows where group column is NA (blank/standard leftovers)
+  n_before_cleanup <- nrow(sample_df)
+  kept_rows <- rep(TRUE, n_before_cleanup)
+  gc <- structure$group_col
+  if (!is.null(gc) && gc %in% colnames(sample_df)) {
+    kept_rows <- !is.na(sample_df[[gc]]) &
+                   trimws(as.character(sample_df[[gc]])) != "" &
+                   tolower(trimws(as.character(sample_df[[gc]]))) != "na" &
+                   tolower(trimws(as.character(sample_df[[gc]]))) != "nan"
+    sample_df <- sample_df[kept_rows, , drop = FALSE]
+    rownames(sample_df) <- NULL
+  }
+
   # Get concentration columns
   sl_cols <- intersect(structure$sphingolipid_cols, colnames(sample_df))
   concentrations <- sample_df[, sl_cols, drop = FALSE]
-  
+
   # Force numeric
   for (col in sl_cols) {
     sample_df[[col]] <- suppressWarnings(as.numeric(as.character(sample_df[[col]])))
   }
   concentrations <- sample_df[, sl_cols, drop = FALSE]
+
+  # Recompute LOD counts/rows against the final (cleaned) row set.
+  # Original lod_rows (0-indexed) may reference rows removed by final cleanup.
+  # Map old row indices to new positions in the surviving data.
+  surviving_old <- which(kept_rows) - 1L     # 0-indexed old rows that survived
+  old_to_new    <- rep(NA_integer_, n_before_cleanup)
+  old_to_new[surviving_old + 1L] <- seq_along(surviving_old) - 1L
+
+  for (col in names(structure$analyte_lod_rows)) {
+    old_lod <- structure$analyte_lod_rows[[col]]  # 0-indexed
+    new_lod <- old_to_new[old_lod + 1L]
+    new_lod <- new_lod[!is.na(new_lod)]
+    structure$analyte_lod_rows[[col]]   <- new_lod
+    structure$analyte_lod_counts[[col]] <- length(new_lod)
+  }
   
   # Derived calculations
   percentages <- calculate_percentages(sample_df, sl_cols)

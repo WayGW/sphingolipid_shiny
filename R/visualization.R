@@ -310,26 +310,36 @@ plot_twoway_interaction_multi_panel <- function(data, value_cols,
                                                   style          = "whitegrid") {
   fa_name <- factor_a_name %||% sub("^factor_", "", factor_a_col, ignore.case = TRUE)
   fb_name <- factor_b_name %||% sub("^factor_", "", factor_b_col, ignore.case = TRUE)
-  
+
+  # Pre-filter: remove rows with NA/empty in either factor
+  keep <- !is.na(data[[factor_a_col]]) & !is.na(data[[factor_b_col]]) &
+            trimws(as.character(data[[factor_a_col]])) != "" &
+            trimws(as.character(data[[factor_b_col]])) != ""
+  data <- data[keep, , drop = FALSE]
+
   groups_fb <- unique(data[[factor_b_col]])
   colors    <- get_group_colors(groups_fb, palette)
   the_theme <- get_theme(style)
-  
+
   plots <- lapply(value_cols, function(col) {
-    df <- data[!is.na(data[[factor_a_col]]) & !is.na(data[[factor_b_col]]) &
-                 !is.na(data[[col]]), ]
-    
+    df <- data[!is.na(data[[col]]), , drop = FALSE]
+
     tryCatch({
-      summ <- df %>%
-        group_by(.data[[factor_a_col]], .data[[factor_b_col]]) %>%
-        summarise(Mean = mean(.data[[col]], na.rm=TRUE),
-                  SE   = sd(.data[[col]], na.rm=TRUE) / sqrt(n()),
-                  .groups = "drop")
-      
-      ggplot(summ, aes(x     = .data[[factor_a_col]],
-                        y     = Mean,
-                        color = .data[[factor_b_col]],
-                        group = .data[[factor_b_col]])) +
+      # Compute summary stats using aggregate (avoids dplyr .data issues)
+      vals   <- df[[col]]
+      grp_a  <- df[[factor_a_col]]
+      grp_b  <- df[[factor_b_col]]
+      summ   <- aggregate(vals, by = list(fa = grp_a, fb = grp_b), FUN = function(x) {
+        c(Mean = mean(x, na.rm = TRUE), SE = sd(x, na.rm = TRUE) / sqrt(length(x)))
+      })
+      summ <- data.frame(
+        fa   = summ$fa,
+        fb   = summ$fb,
+        Mean = summ$x[, "Mean"],
+        SE   = summ$x[, "SE"]
+      )
+
+      ggplot(summ, aes(x = fa, y = Mean, color = fb, group = fb)) +
         geom_line(linewidth = 1) +
         geom_point(size = 3) +
         geom_errorbar(aes(ymin = Mean - SE, ymax = Mean + SE),
@@ -340,11 +350,12 @@ plot_twoway_interaction_multi_panel <- function(data, value_cols,
         theme(axis.text.x = element_text(angle = 45, hjust = 1),
               legend.position = "bottom")
     }, error = function(e) {
-      ggplot() + annotate("text", x=0.5, y=0.5, label=paste("Error:", col)) +
+      ggplot() + annotate("text", x=0.5, y=0.5,
+                          label=paste("Error:", col, "\n", conditionMessage(e))) +
         theme_void()
     })
   })
-  
+
   if (has_patchwork && length(plots) > 0) {
     patchwork::wrap_plots(plots, ncol = ncols, guides = "collect") &
       theme(legend.position = "bottom")

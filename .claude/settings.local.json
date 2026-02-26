@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(sed 's/\\\\\"\"//g')",
+      "Bash(\"/c/Program Files/R/R-4.5.2/bin/Rscript.exe\" -e \"tryCatch\\({ parse\\(''R/report_generation.R''\\); cat\\(''report_generation.R: OK\\\\n''\\) }, error=function\\(e\\) cat\\(paste\\(''ERROR:'', e[[''message'']], ''\\\\n''\\)\\)\\)\")",
+      "Bash(\"/c/Program Files/R/R-4.5.2/bin/Rscript.exe\" -e \":*)"
+    ]
+  }
+}
